@@ -1,0 +1,190 @@
+name: mccding linux stage 3 rootfs v3
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage1_run_id:
+        description: "Stage1 toolchain artifact run id"
+        required: true
+        default: "52284929222"
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  rootfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      WORKDIR: /home/runner/unixnu-sheng-build
+      UNIXNU_TOOLCHAIN: /opt/unixnu-linux
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Checkout mccding sheng zero-mac build repo
+        uses: actions/checkout@v4
+        with:
+          repository: mccding/UniXNU-xiaomipad6spro
+          path: mccding-sheng
+          persist-credentials: false
+
+      - name: Install baseline build tools and Linux ipsw CLI
+        run: |
+          set -eux
+          df -h /
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git curl wget ca-certificates pkg-config cmake ninja-build \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu nasm acpica-tools \
+            bison flex gperf meson libffi-dev libzstd-dev liblzma-dev libxml2-dev \
+            libncurses-dev libfuse3-dev dosfstools mtools parted gdisk 7zip zstd fuse3 \
+            dkms apfsprogs pahole dwarves \
+            python3 python3-dev python3-venv python3-pip python3-pexpect \
+            python3-pefile python3-yaml python3-requests python3-cryptography \
+            python3-mako python3-packaging python3-toml \
+            xz-utils unzip tar cpio rsync libssl-dev zlib1g-dev libbsd-dev uuid-dev \
+            device-tree-compiler tcsh unifdef libelf-dev bc kmod \
+            llvm-dev libclang-dev clang lld lld-18 llvm-18
+          curl -L --fail --retry 5 -o "$RUNNER_TEMP/ipsw-linux.tar.gz" \
+            https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_linux_x86_64.tar.gz
+          tar -xzf "$RUNNER_TEMP/ipsw-linux.tar.gz" -C "$RUNNER_TEMP" ipsw
+          sudo install -m755 "$RUNNER_TEMP/ipsw" /usr/local/bin/ipsw
+          ipsw version
+          df -h /
+
+      - name: Download and restore stage1 toolchain
+        uses: actions/download-artifact@v4
+        with:
+          name: mccding-linux-toolchain
+          path: ${{ runner.temp }}/stage1-artifact
+          run-id: ${{ inputs.stage1_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify and restore Linux toolchain
+        run: |
+          set -eux
+          EXPECTED=$(awk '{print $1}' "$RUNNER_TEMP/stage1-artifact/unixnu-toolchain.sha256")
+          ACTUAL=$(sha256sum "$RUNNER_TEMP/stage1-artifact/unixnu-toolchain.tar.zst" | awk '{print $1}')
+          test "$EXPECTED" = "$ACTUAL"
+          sudo tar --zstd -x -C /opt -f "$RUNNER_TEMP/stage1-artifact/unixnu-toolchain.tar.zst"
+          sudo "$UNIXNU_TOOLCHAIN/CommandLineTools/usr/bin/ld" -v 2>&1 | grep -q 'ld64-956.6'
+          df -h /
+
+      - name: Configure locked identity and unixnu layout
+        working-directory: mccding-sheng
+        run: |
+          set -eux
+          chmod +x sheng-build
+          ./sheng-build config init \
+            --unique-chip-id "0x3F5A9C21" \
+            --ram-gb 12 \
+            --storage-mode single \
+            --macos-part-label unixnu \
+            --macos-first-lba 3094592 \
+            --macos-last-lba 42416191 \
+            --data-gib 128 \
+            --menu-default macos \
+            --menu-timeout 8 \
+            --menu-tag-style action \
+            --enable-cover-keyboard \
+            --boot-splash
+          ./sheng-build config validate
+          ./sheng-build config resolve
+
+      - name: Fetch pinned sources using recorded tested UniXNU ref
+        working-directory: mccding-sheng
+        run: |
+          set -eux
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('pins.toml')
+          s = p.read_text()
+          old = 'd830d23b0d19c9322d906c21afeca1d6c54aeffe'
+          new = 'f383c9fad229bee0e9b2161fd05c6eaf78bc858e'
+          assert old in s
+          p.write_text(s.replace(old, new, 1))
+          print('UniXNU pin:', new)
+          PY
+          ./sheng-build fetch
+          df -h /
+
+      - name: Patch unixnu root lookup label for single-slot separate partition
+        run: |
+          set -eux
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          src = Path(os.environ["WORKDIR"]) / "src"
+          layout = src / "UniXNU-sheng/drivers/ShengUfs/RootLayout.h"
+          s = layout.read_text()
+          old = 'static const char wanted[] = "userdata";'
+          new = 'static const char wanted[] = "unixnu";'
+          if new not in s:
+              assert old in s, f"RootLayout anchor not found: {layout}"
+              layout.write_text(s.replace(old, new, 1))
+          print("ROOT_LAYOUT_PATCHED", new in layout.read_text())
+          native = src / "UniXNU/drivers/NativeUfs/src/NativeUfs.cpp"
+          if native.is_file():
+              text = native.read_text()
+              if '"unixnu"' not in text and '"userdata"' in text:
+                  native.write_text(text.replace('"userdata"', '"unixnu"'))
+              print("NATIVEUFS_PATCHED", '"unixnu"' in native.read_text())
+          else:
+              print("NATIVEUFS_MISSING")
+          PY
+          grep -n 'wanted' "$WORKDIR/src/UniXNU-sheng/drivers/ShengUfs/RootLayout.h" | head -5
+
+      - name: Install restored-toolchain shims and verify ld64-956.6
+        run: |
+          set -eux
+          for n in xcrun plutil codesign; do
+            sudo install -m755 "$WORKDIR/src/UniXNU/scripts/linux/$n" "/usr/bin/$n"
+          done
+          "$UNIXNU_TOOLCHAIN/CommandLineTools/usr/bin/ld" -v 2>&1 | grep -q 'ld64-956.6'
+          "$UNIXNU_TOOLCHAIN/CommandLineTools/usr/bin/ld" -v 2>&1 | head -2
+
+      - name: Build macOS 27.3 userdata-root.img (SHNGROOT v2)
+        working-directory: mccding-sheng
+        run: |
+          set -eux
+          ./sheng-build build rootfs
+          df -h /
+
+      - name: Locate and split the 16.4 GiB root image for upload
+        run: |
+          set -eux
+          ROOT=$(find "$WORKDIR/src/UniXNU/out" -type f -name userdata-root.img -print -quit)
+          test -n "$ROOT"
+          echo "ROOT=$ROOT"
+          ls -lh "$ROOT"
+          mkdir -p "$RUNNER_TEMP/stage3-artifact"
+          cp "$ROOT" "$RUNNER_TEMP/stage3-artifact/userdata-root.img"
+          (
+            cd "$RUNNER_TEMP/stage3-artifact"
+            sha256sum userdata-root.img | tee userdata-root.img.sha256
+            split -b 2G -d -a 1 userdata-root.img userdata-root.img.part
+            rm -f userdata-root.img
+            printf '%s\n' 'Concatenate all parts in order: cat userdata-root.img.part* > userdata-root.img' > REJOIN.txt
+            sha256sum userdata-root.img.part* > parts.sha256
+            ls -lh .
+          )
+          rm -f "$ROOT"
+          df -h /
+
+      - name: Upload rootfs artifact (2 GiB parts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: mccding-linux-rootfs
+          path: ${{ runner.temp }}/stage3-artifact
+          if-no-files-found: error
+          retention-days: 7
