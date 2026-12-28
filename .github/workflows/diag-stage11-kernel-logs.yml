@@ -1,0 +1,31 @@
+name: diag stage11 kernel logs
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  show:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download stored kernel logs artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: mccding-linux-kernel-logs
+          run-id: 52332590966
+          path: logs
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Show context around the inline-assembly clang errors
+        run: |
+          set -eux
+          find logs -type f -ls | head -50
+          LOG=$(find logs -type f -name kernel-bootstrap.log -print -quit)
+          echo "LOG=$LOG"
+          test -n "$LOG"
+          grep -n -B30 -A30 'error: expected writable system register or pstate' "$LOG" | head -400 || true
+          grep -n -B30 -A30 'error: expected readable system register' "$LOG" | head -400 || true
+          grep -n -B5 -A5 'error generated' "$LOG" | tail -200 || true
