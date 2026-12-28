@@ -1,0 +1,49 @@
+name: package keeper (macos queue auto-retry)
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: package-keeper
+  cancel-in-progress: false
+
+jobs:
+  keep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch package when the queue is empty
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: v1.0.2
+          IMAGES: images-macos-16k-12gb
+        run: |
+          set -euo pipefail
+          echo "now=$(date -u +%H:%M:%SZ)"
+
+          # 已经有产物就收工，不再点火
+          found=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" \
+            --jq "[.artifacts[] | select(.name==\"$IMAGES\")] | length")
+          echo "images_artifact_count=$found"
+          if [ "$found" != "0" ]; then
+            echo "RESULT=ALREADY_BUILT"; exit 0
+          fi
+
+          # 有排队/运行中的 package 就不动，避免并发组互相取消
+          active=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/package.yml/runs?per_page=20" \
+            --jq '[.workflow_runs[] | select(.status=="queued" or .status=="in_progress" or .status=="pending" or .status=="requested" or .status=="waiting")] | length')
+          echo "active_package_runs=$active"
+          if [ "$active" != "0" ]; then
+            echo "RESULT=WAIT_EXISTING"; exit 0
+          fi
+
+          gh workflow run package.yml --repo "$GITHUB_REPOSITORY" --ref "$REF" \
+            -f os=macos -f page_size=16k -f ram=12gb -f init_data=true \
+            -f data_size_gib=128 -f unique_chip_id=3F5A9C21
+          echo "RESULT=DISPATCHED"
