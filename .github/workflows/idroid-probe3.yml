@@ -1,0 +1,53 @@
+name: idroid probe 3 (Linux ARM64)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Probe exact hdiutil UDTO APFS path
+        id: xcode
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@v1
+        with:
+          enable-network: "true"
+          mount-workspace: "true"
+          prepare-swiftpm: "false"
+          timeout: "1800"
+          command: |
+            set -x
+            rm -rf /tmp/idroid-data-mnt /tmp/idroid-scratch.cdr /tmp/idroid-data-copy
+            mkdir -p /tmp/idroid-data-mnt
+            echo '--- probe 3: exact new_volume hdiutil sequence ---'
+            if hdiutil create -size 2g -layout NONE -fs APFS -volname Data -type UDTO /tmp/idroid-scratch.cdr > /tmp/probe3-create.log 2>&1; then
+              echo PROBE3_CREATE_OK
+              ls -l /tmp/idroid-scratch.cdr || true
+              if hdiutil attach -nobrowse -owners on -mountpoint /tmp/idroid-data-mnt -plist /tmp/idroid-scratch.cdr > /tmp/probe3-attach.log 2>&1; then
+                echo PROBE3_ATTACH_OK
+                df -h /tmp/idroid-data-mnt 2>&1 || true
+                touch /tmp/idroid-data-mnt/probe-file 2>&1 && echo PROBE3_TOUCH_OK || echo PROBE3_TOUCH_FAIL
+                ditto /tmp/idroid-data-mnt /tmp/idroid-data-copy > /tmp/probe3-ditto.log 2>&1 && echo PROBE3_DITTO_OK || { echo PROBE3_DITTO_FAIL; tail -30 /tmp/probe3-ditto.log; }
+                chflags -R nouchg,noschg /tmp/idroid-data-mnt > /tmp/probe3-chflags.log 2>&1 && echo PROBE3_CHFLAGS_OK || { echo PROBE3_CHFLAGS_FAIL; cat /tmp/probe3-chflags.log; }
+                hdiutil detach /tmp/idroid-data-mnt > /tmp/probe3-detach.log 2>&1 && echo PROBE3_DETACH_OK || { echo PROBE3_DETACH_FAIL; cat /tmp/probe3-detach.log; }
+              else
+                echo PROBE3_ATTACH_FAIL
+                cat /tmp/probe3-attach.log
+              fi
+            else
+              echo PROBE3_CREATE_FAIL
+              cat /tmp/probe3-create.log
+            fi
+            echo PROBE3_DONE
+
+      - name: Unmount iDroid workspace
+        if: always() && steps.xcode.outputs.cleanup != ''
+        env:
+          CLEANUP: ${{ steps.xcode.outputs.cleanup }}
+        run: bash "$CLEANUP"
