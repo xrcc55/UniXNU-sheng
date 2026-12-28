@@ -1,0 +1,26 @@
+name: diag stage20 gop archive log
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  show:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download stored kernel logs artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: mccding-linux-kernel-logs
+          run-id: 52370011151
+          path: logs
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Print the full archive-19 build log with the compile-failed source
+        run: |
+          set -eux
+          ls -l logs/archive-19-build-gop-legacy-display-27.log
+          cat logs/archive-19-build-gop-legacy-display-27.log
