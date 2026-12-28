@@ -1,0 +1,119 @@
+name: sheng seed linux (128GiB)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      SEED_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+      IPSW_URL: https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build APFS kernel module and install ipsw CLI
+        run: |
+          set -eux
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git pkg-config dkms kmod pahole \
+            linux-headers-$(uname -r) apfsprogs unzip
+          git clone --depth 1 https://github.com/linux-apfs/linux-apfs-rw.git "$RUNNER_TEMP/apfs-rw"
+          make -C "$RUNNER_TEMP/apfs-rw" -j"$(nproc)" KERNELRELEASE="$(uname -r)"
+          sudo mkdir -p "/lib/modules/$(uname -r)/extra"
+          sudo cp "$RUNNER_TEMP/apfs-rw/apfs.ko" "/lib/modules/$(uname -r)/extra/"
+          sudo depmod -a
+          sudo modprobe apfs
+          lsmod | grep '^apfs'
+          command -v mkapfs
+          curl -L --fail --retry 5 -o "$RUNNER_TEMP/ipsw-linux.tar.gz" \
+            https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_linux_x86_64.tar.gz
+          tar -xzf "$RUNNER_TEMP/ipsw-linux.tar.gz" -C "$RUNNER_TEMP" ipsw
+          sudo install -m755 "$RUNNER_TEMP/ipsw" /usr/local/bin/ipsw
+          ipsw version
+          df -h /
+
+      - name: Download macOS 27.3 IPSW (27.2 GB)
+        run: |
+          set -eux
+          mkdir -p "$RUNNER_TEMP/sheng-seed/os"
+          curl -L --fail --retry 5 --retry-delay 5 --output "$RUNNER_TEMP/sheng-seed/ipsw.zip" "$IPSW_URL"
+          ls -lh "$RUNNER_TEMP/sheng-seed/ipsw.zip"
+          df -h /
+
+      - name: Extract and decrypt the OS system image
+        run: |
+          set -eux
+          WORK="$RUNNER_TEMP/sheng-seed"
+          python3 - "$WORK/ipsw.zip" "$WORK/os" "$WORK/selection.json" <<'PY'
+          import json, plistlib, shutil, sys, zipfile
+          from collections import Counter
+          from pathlib import Path
+
+          ipsw, outdir, selection = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+          outdir.mkdir(parents=True, exist_ok=True)
+          with zipfile.ZipFile(ipsw) as archive:
+              manifest = plistlib.loads(archive.read('BuildManifest.plist'))
+              print('IPSW:', manifest.get('ProductVersion'), manifest.get('ProductBuildVersion'))
+              paths = []
+              for ident in manifest.get('BuildIdentities', []):
+                  entry = (ident.get('Manifest') or {}).get('OS') or {}
+                  path = ((entry.get('Info') or {}).get('Path'))
+                  if path:
+                      info = ident.get('Info') or {}
+                      paths.append((info.get('ProductType'), info.get('RestoreBehavior'), path))
+              counts = Counter(path for _, _, path in paths)
+              print('OS path counts:', counts.most_common(10))
+              unique = list(counts)
+              pick = next((path for product, restore, path in paths
+                           if product == 'Mac17,11' and restore == 'Erase'), None)
+              if pick is None and len(unique) == 1:
+                  pick = unique[0]
+              if pick is None:
+                  print('Candidates:', sorted(set(paths))[:20])
+                  raise SystemExit('cannot select OS system image path from BuildManifest')
+              print('OS member:', pick)
+              dest = outdir / Path(pick).name
+              with archive.open(pick) as source, dest.open('wb') as target:
+                  shutil.copyfileobj(source, target, 1024 * 1024)
+          selection.write_text(json.dumps({'member': pick, 'aea': str(dest)}), encoding='utf-8')
+          print('extracted:', dest, dest.stat().st_size)
+          PY
+          OS_AEA=$(python3 -c "import json; print(json.load(open('$WORK/selection.json'))['aea'])")
+          ipsw fw aea "$OS_AEA" --output "$(dirname "$OS_AEA")"
+          OS_DMG=${OS_AEA%.aea}
+          test -f "$OS_DMG"
+          echo "OS_DMG=$OS_DMG" >> "$GITHUB_ENV"
+          ls -lh "$OS_DMG"
+          rm -f "$WORK/ipsw.zip"
+          df -h /
+
+      - name: Build the 128 GiB Data seed on Linux
+        run: |
+          set -eux
+          WORK="$RUNNER_TEMP/sheng-seed"
+          sudo env PATH="$PATH" SEED_PASSWORD="$SEED_PASSWORD" \
+            python3 "$GITHUB_WORKSPACE/sheng_seed_linux.py" \
+              --os-dmg "$OS_DMG" \
+              --output "$WORK/data.dbr" \
+              --gib 128 \
+              --volume-uuid 79157BD4-6A8C-45D6-A0EB-11FEA89BDE46 \
+              --user unixnu --auto-login
+          ls -lh "$WORK/data.dbr"
+          sha256sum "$WORK/data.dbr" | tee "$WORK/DATA_SEED_INFO.txt"
+          df -h /
+
+      - name: Upload the Data seed artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-data-seed-128g
+          path: |
+            ${{ runner.temp }}/sheng-seed/data.dbr
+            ${{ runner.temp }}/sheng-seed/DATA_SEED_INFO.txt
+          if-no-files-found: error
+          retention-days: 7
