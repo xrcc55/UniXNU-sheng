@@ -1,0 +1,24 @@
+name: macos15 runner probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: Check macOS runner availability and installed Xcode
+        run: |
+          sw_vers
+          uname -a
+          df -h /
+          xcodebuild -version || true
+          xcrun --sdk macosx --show-sdk-version || true
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          command -v hdiutil diskutil python3 || true
+          python3 --version || true
+          echo MACOS15_PROBE_DONE
