@@ -1,0 +1,67 @@
+name: apfs seed probe (Ubuntu)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show runner kernel and APFS package availability
+        run: |
+          set -x
+          uname -a
+          head -5 /etc/os-release
+          ls -ld /lib/modules/$(uname -r)/build || true
+          apt-cache show apfs-dkms apfsprogs linux-headers-$(uname -r) 2>&1 | head -60 || true
+          df -h /
+
+      - name: Install kernel headers and build APFS kernel module + mkapfs
+        run: |
+          set -eux
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git pkg-config dkms kmod pahole \
+            linux-headers-$(uname -r)
+          if sudo apt-get install -y --no-install-recommends apfs-dkms apfsprogs; then
+            echo APFS_APT_INSTALLED
+          else
+            echo APFS_APT_UNAVAILABLE_BUILD_FROM_SOURCE
+            git clone --depth 1 https://github.com/linux-apfs/linux-apfs-rw.git "$RUNNER_TEMP/apfs-rw"
+            make -C "$RUNNER_TEMP/apfs-rw" -j"$(nproc)" KERNELRELEASE="$(uname -r)"
+            sudo mkdir -p "/lib/modules/$(uname -r)/extra"
+            sudo cp "$RUNNER_TEMP/apfs-rw/apfs.ko" "/lib/modules/$(uname -r)/extra/"
+            sudo depmod -a
+            git clone --depth 1 https://github.com/linux-apfs/apfsprogs.git "$RUNNER_TEMP/apfsprogs"
+            make -C "$RUNNER_TEMP/apfsprogs" -j"$(nproc)"
+            sudo make -C "$RUNNER_TEMP/apfsprogs" install
+          fi
+          sudo modprobe apfs
+          lsmod | grep '^apfs'
+          command -v mkapfs
+          mkapfs --help || true
+
+      - name: Create, mount, write and unmount a small APFS image
+        run: |
+          set -eux
+          IMG=/mnt/apfs-probe.img
+          MNT=/mnt/apfs-probe
+          sudo umount "$MNT" 2>/dev/null || true
+          sudo rm -f "$IMG"
+          truncate -s 512M "$IMG"
+          mkapfs -L Data -u 79157BD4-6A8C-45D6-A0EB-11FEA89BDE46 "$IMG"
+          LOOP=$(sudo losetup --find --show "$IMG")
+          echo "loop=$LOOP"
+          sudo mkdir -p "$MNT"
+          sudo mount -t apfs -o readwrite "$LOOP" "$MNT"
+          sudo sh -c 'echo APFS_WRITE_OK > /mnt/apfs-probe/hello.txt && cat /mnt/apfs-probe/hello.txt'
+          df -h "$MNT"
+          sudo umount "$MNT"
+          sudo losetup -d "$LOOP"
+          echo APFS_PROBE_DONE
