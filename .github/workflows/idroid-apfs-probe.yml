@@ -1,0 +1,78 @@
+name: idroid apfs probe (Linux ARM64)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Probe APFS + toolchain inside iDroid macOS guest
+        id: xcode
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@v1
+        with:
+          enable-network: "true"
+          mount-workspace: "true"
+          prepare-swiftpm: "false"
+          timeout: "4200"
+          command: |
+            set -x
+            echo "=== guest identity ==="
+            sw_vers
+            uname -a
+            echo "=== clang ==="
+            xcrun --sdk macosx clang --version 2>&1 | head -3
+            printf 'int main(){return 0;}' > /tmp/t.c
+            if xcrun --sdk macosx clang -target arm64-apple-macos27.0 /tmp/t.c -o /tmp/t 2>/tmp/c.log; then
+              echo CLANG_OK
+              file /tmp/t
+            else
+              echo CLANG_FAIL
+              cat /tmp/c.log
+            fi
+            echo "=== APFS 1 GiB (in-call) ==="
+            rm -rf /tmp/s.dmg
+            if hdiutil create -size 1g -fs APFS -volname probe /tmp/s.dmg -quiet 2>/tmp/h1.log; then
+              echo CREATE1G_OK
+            else
+              echo CREATE1G_FAIL
+              cat /tmp/h1.log
+            fi
+            if hdiutil attach /tmp/s.dmg -quiet 2>/tmp/h2.log; then
+              echo ATTACH1G_OK
+            else
+              echo ATTACH1G_FAIL
+              cat /tmp/h2.log
+            fi
+            diskutil apfs list 2>&1 | head -40
+            df -h 2>&1 | tail -8
+            hdiutil detach /Volumes/probe 2>/dev/null || true
+            echo "=== APFS 128 GiB sparse ==="
+            rm -rf /tmp/big.sparsebundle
+            if hdiutil create -size 128g -fs APFS -type SPARSEBUNDLE -volname bigprobe /tmp/big.sparsebundle -quiet 2>/tmp/h3.log; then
+              echo CREATE128_OK
+            else
+              echo CREATE128_FAIL
+              cat /tmp/h3.log
+            fi
+            du -sh /tmp/big.sparsebundle 2>/dev/null || true
+            df -h /tmp 2>&1 | tail -3
+            echo "=== other tools ==="
+            command -v newfs_apfs && (newfs_apfs -h 2>&1 | head -3) || echo NO_NEWFS_APFS
+            command -v ipsw && (ipsw version 2>&1 | head -3) || echo NO_IPSW
+            for t in mtools mcopy dtc ninja cmake rustup zstd python3 git curl; do
+              if command -v "$t" >/dev/null 2>&1; then echo "have $t"; else echo "no $t"; fi
+            done
+            echo PROBE_DONE
+
+      - name: Unmount iDroid workspace
+        if: always() && steps.xcode.outputs.cleanup != ''
+        env:
+          CLEANUP: ${{ steps.xcode.outputs.cleanup }}
+        run: bash "$CLEANUP"
