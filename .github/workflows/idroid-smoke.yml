@@ -1,0 +1,46 @@
+name: idroid smoke (Linux ARM64)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Provision iDroid macOS and Xcode on ARM64 Linux
+        id: xcode
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@v1
+        with:
+          enable-network: "true"
+          mount-workspace: "true"
+          prepare-swiftpm: "false"
+          timeout: "1500"
+          command: |
+            set -x
+            uname -a
+            sw_vers 2>&1 || true
+            xcodebuild -version 2>&1 || true
+            xcrun --sdk macosx --show-sdk-version 2>&1 || true
+            ls -ld /Applications/Xcode*.app 2>/dev/null || true
+            command -v hdiutil || true
+            command -v diskutil || true
+            if hdiutil help >/tmp/hdiutil.log 2>&1; then echo HDIUTIL_OK; else echo HDIUTIL_FAIL; cat /tmp/hdiutil.log; fi
+            if diskutil list >/tmp/diskutil.log 2>&1; then echo DISKUTIL_OK; else echo DISKUTIL_FAIL; cat /tmp/diskutil.log; fi
+            command -v brew || true
+            python3 --version 2>&1 || true
+            git --version 2>&1 || true
+            curl --version 2>&1 | head -1 || true
+            df -h / /work 2>&1 || true
+            echo SMOKE_DONE
+
+      - name: Unmount iDroid workspace
+        if: always() && steps.xcode.outputs.cleanup != ''
+        env:
+          CLEANUP: ${{ steps.xcode.outputs.cleanup }}
+        run: bash "$CLEANUP"
