@@ -1,0 +1,48 @@
+name: apfs seed probe 3 (Ubuntu)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build APFS kernel module from source + install mkapfs
+        run: |
+          set -eux
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git pkg-config dkms kmod pahole \
+            linux-headers-$(uname -r) apfsprogs
+          git clone --depth 1 https://github.com/linux-apfs/linux-apfs-rw.git "$RUNNER_TEMP/apfs-rw"
+          make -C "$RUNNER_TEMP/apfs-rw" -j"$(nproc)" KERNELRELEASE="$(uname -r)"
+          sudo mkdir -p "/lib/modules/$(uname -r)/extra"
+          sudo cp "$RUNNER_TEMP/apfs-rw/apfs.ko" "/lib/modules/$(uname -r)/extra/"
+          sudo depmod -a
+          sudo modprobe apfs
+          lsmod | grep '^apfs'
+          command -v mkapfs
+
+      - name: Create, mount, write and unmount a small APFS image in RUNNER_TEMP
+        run: |
+          set -eux
+          IMG="$RUNNER_TEMP/apfs-probe.img"
+          MNT="$RUNNER_TEMP/apfs-probe"
+          rm -f "$IMG"
+          truncate -s 512M "$IMG"
+          mkapfs -L Data -u 79157BD4-6A8C-45D6-A0EB-11FEA89BDE46 "$IMG"
+          LOOP=$(sudo losetup --find --show "$IMG")
+          echo "loop=$LOOP"
+          mkdir -p "$MNT"
+          sudo mount -t apfs -o readwrite "$LOOP" "$MNT"
+          sudo sh -c 'echo APFS_WRITE_OK > "$0/hello.txt" && cat "$0/hello.txt"' "$MNT"
+          df -h "$MNT"
+          sudo umount "$MNT"
+          sudo losetup -d "$LOOP"
+          echo APFS_PROBE_DONE
