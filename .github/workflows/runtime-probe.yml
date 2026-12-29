@@ -1,0 +1,32 @@
+name: mccding runtime probe
+
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download stage1 toolchain
+        uses: actions/download-artifact@v4
+        with:
+          name: mccding-linux-toolchain
+          path: ${{ runner.temp }}/tf
+          run-id: 52284929222
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Restore and list clang runtime archives
+        run: |
+          set -eux
+          sudo tar --zstd -x -C /opt -f "$RUNNER_TEMP/tf/unixnu-toolchain.tar.zst"
+          find /opt/unixnu-linux -type f \( -name 'libclang_rt*.a' -o -name '*builtins*.a' -o -name '*profile*.a' \) | head -200
+          find /opt/unixnu-linux -maxdepth 5 -type d -name 'darwin' | head -20
+          ls -l /opt/unixnu-linux/llvm/lib/clang/24/lib/darwin 2>/dev/null | head -200 || true
+          for f in $(find /opt/unixnu-linux -type f -name 'libclang_rt*.a'); do
+            echo "== $f"
+            /opt/unixnu-linux/llvm/bin/llvm-nm -g "$f" 2>/dev/null | grep -E '____udivti3|___udivti3|__llvm_profile_get_size_for_buffer_internal|__llvm_profile_write_buffer_internal' | head -10 || true
+          done
