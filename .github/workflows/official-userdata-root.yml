@@ -1,0 +1,164 @@
+name: official userdata root (macos 27.3)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  userdata:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      UNIXNU_TOOLCHAIN: /opt/unixnu-linux
+      IPSW_URL: https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Checkout official UniXNU core at v1.1.1 pin
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 8d507acef18c003e276199af3a72edecf27fa881
+          path: UniXNU
+          submodules: recursive
+
+      - name: Checkout official UniXNU-sheng at v1.1.1
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: 989cd27e39b52b74dad43d1f2b20541111d936ca
+          path: UniXNU-sheng
+          submodules: recursive
+
+      - name: Checkout official companion uefi-sheng
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          submodules: false
+
+      - name: Checkout official NativeMetal companion
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: 46e522aa14d1ee44737b507b442fb0204e431352
+          path: NativeMetal
+          submodules: false
+
+      - name: Install baseline build tools and Linux ipsw CLI
+        run: |
+          set -eux
+          df -h /
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git curl wget ca-certificates pkg-config cmake ninja-build \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu nasm acpica-tools \
+            bison flex gperf meson libffi-dev libzstd-dev liblzma-dev libxml2-dev \
+            libncurses-dev libfuse3-dev dosfstools mtools parted gdisk 7zip zstd fuse3 \
+            dkms apfsprogs pahole dwarves \
+            python3 python3-dev python3-venv python3-pip python3-pexpect \
+            python3-pefile python3-yaml python3-requests python3-cryptography \
+            python3-mako python3-packaging python3-toml \
+            xz-utils unzip tar cpio rsync libssl-dev zlib1g-dev libbsd-dev uuid-dev \
+            device-tree-compiler tcsh unifdef libelf-dev bc kmod \
+            llvm-dev libclang-dev clang lld lld-18 llvm-18
+          curl -L --fail --retry 5 -o "$RUNNER_TEMP/ipsw-linux.tar.gz" \
+            https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_linux_x86_64.tar.gz
+          tar -xzf "$RUNNER_TEMP/ipsw-linux.tar.gz" -C "$RUNNER_TEMP" ipsw
+          sudo install -m755 "$RUNNER_TEMP/ipsw" /usr/local/bin/ipsw
+          ipsw version
+          df -h /
+
+      - name: Download and restore stage1 Linux toolchain
+        uses: actions/download-artifact@v4
+        with:
+          name: mccding-linux-toolchain
+          path: ${{ runner.temp }}/stage1-artifact
+          run-id: 52284929222
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify and restore Linux toolchain
+        run: |
+          set -eux
+          EXPECTED=$(awk '{print $1}' "$RUNNER_TEMP/stage1-artifact/unixnu-toolchain.sha256")
+          ACTUAL=$(sha256sum "$RUNNER_TEMP/stage1-artifact/unixnu-toolchain.tar.zst" | awk '{print $1}')
+          test "$EXPECTED" = "$ACTUAL"
+          sudo tar --zstd -x -C /opt -f "$RUNNER_TEMP/stage1-artifact/unixnu-toolchain.tar.zst"
+          sudo "$UNIXNU_TOOLCHAIN/CommandLineTools/usr/bin/ld" -v 2>&1 | grep -q 'ld64-956.6'
+          df -h /
+
+      - name: Install restored-toolchain shims
+        run: |
+          set -eux
+          for n in xcrun plutil codesign; do
+            sudo install -m755 "$PWD/UniXNU/scripts/linux/$n" "/usr/bin/$n"
+          done
+          "$UNIXNU_TOOLCHAIN/CommandLineTools/usr/bin/ld" -v 2>&1 | head -2
+
+      - name: Official defconfig and fetch
+        run: |
+          set -eux
+          cd UniXNU
+          ./unixnu defconfig sheng_macos -D ../UniXNU-sheng
+          ./unixnu fetch -D ../UniXNU-sheng --os macos-27
+          ./unixnu status -D ../UniXNU-sheng --os macos-27 --json | head -200
+
+      - name: Official userdata dry-run
+        run: |
+          set -eux
+          cd UniXNU
+          ./unixnu build userdata -D ../UniXNU-sheng --os macos-27 --ipsw "$IPSW_URL" --dry-run
+
+      - name: Official userdata build
+        run: |
+          set -eux
+          cd UniXNU
+          ./unixnu build userdata -D ../UniXNU-sheng --os macos-27 --ipsw "$IPSW_URL"
+
+      - name: Inspect userdata outputs
+        run: |
+          set -eux
+          find UniXNU/out -maxdepth 8 -name 'userdata-root*' -ls
+          OUT=$(find UniXNU/out -type f -name userdata-root.img | head -1)
+          test -n "$OUT"
+          echo "USERDATA_IMG=$OUT" >> "$GITHUB_ENV"
+          ls -lh "$OUT"
+          sha256sum "$OUT"
+          df -h /
+
+      - name: Prepare split release package
+        run: |
+          set -eux
+          mkdir -p "$RUNNER_TEMP/userdata-artifact"
+          cp "$(dirname "$USERDATA_IMG")/userdata-root.json" "$RUNNER_TEMP/userdata-artifact/" 2>/dev/null || true
+          sha256sum "$USERDATA_IMG" | tee "$RUNNER_TEMP/userdata-artifact/userdata-root.img.sha256"
+          split -b 2000M -d "$USERDATA_IMG" "$RUNNER_TEMP/userdata-artifact/userdata-root.img.part-"
+          cd "$RUNNER_TEMP/userdata-artifact"
+          sha256sum userdata-root.img.part-* > parts.sha256
+          cat > REJOIN.txt <<'EOF'
+          Rejoin:
+            cat userdata-root.img.part-* > userdata-root.img
+            sha256sum -c userdata-root.img.sha256
+          EOF
+          ls -lh
+
+      - name: Upload official userdata root artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: official-userdata-root-macos-16k-12gb
+          path: ${{ runner.temp }}/userdata-artifact
+          if-no-files-found: error
+          retention-days: 7
