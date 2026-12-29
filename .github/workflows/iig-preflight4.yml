@@ -1,0 +1,136 @@
+name: mccding iig preflight 4
+
+on:
+  workflow_dispatch:
+    inputs:
+      logs_run_id:
+        description: "Run id whose mccding-linux-kernel-logs artifact has sheng-source-drivers headers"
+        required: true
+        default: "52423262796"
+      stage1_run_id:
+        description: "Stage1 toolchain artifact run id"
+        required: true
+        default: "52284929222"
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      WORKDIR: /home/runner/unixnu-sheng-build
+      UNIXNU_TOOLCHAIN: /opt/unixnu-linux
+    steps:
+      - name: Download kernel logs artifact from stage30
+        uses: actions/download-artifact@v4
+        with:
+          name: mccding-linux-kernel-logs
+          path: ${{ runner.temp }}/preflight-artifact
+          run-id: ${{ inputs.logs_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Inspect artifact layout and locate sheng-source-drivers headers
+        run: |
+          set -eux
+          find "$RUNNER_TEMP/preflight-artifact" -maxdepth 5 -type d | head -100
+          find "$RUNNER_TEMP/preflight-artifact" -maxdepth 4 -type f | head -60
+          du -sh "$RUNNER_TEMP/preflight-artifact"
+          HDR=$(find "$RUNNER_TEMP/preflight-artifact" -type d -path '*/sheng-source-drivers/headers/include' -print -quit)
+          echo "HDR=$HDR"
+          test -n "$HDR"
+          echo "HDR=$HDR" >> "$GITHUB_ENV"
+          ls "$HDR/IOKit/hid" | head
+
+      - name: Download stage1 toolchain
+        uses: actions/download-artifact@v4
+        with:
+          name: mccding-linux-toolchain
+          path: ${{ runner.temp }}/stage1-artifact
+          run-id: ${{ inputs.stage1_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Restore stage1 toolchain
+        run: |
+          set -eux
+          EXPECTED=$(awk '{print $1}' "$RUNNER_TEMP/stage1-artifact/unixnu-toolchain.sha256")
+          ACTUAL=$(sha256sum "$RUNNER_TEMP/stage1-artifact/unixnu-toolchain.tar.zst" | awk '{print $1}')
+          test "$EXPECTED" = "$ACTUAL"
+          sudo tar --zstd -x -C /opt -f "$RUNNER_TEMP/stage1-artifact/unixnu-toolchain.tar.zst"
+          sudo "$UNIXNU_TOOLCHAIN/CommandLineTools/usr/bin/ld" -v 2>&1 | grep -q 'ld64-956.6'
+          ls -l "$UNIXNU_TOOLCHAIN/XcodeDefault.xctoolchain/usr/bin/iig"
+
+      - name: Fetch pinned XNU and IOHIDFamily iig sources
+        run: |
+          set -eux
+          P="$RUNNER_TEMP/iigpre"
+          mkdir -p "$P"
+          cd "$P"
+          curl -L --fail --retry 3 --max-time 300 -o xnu.tar.gz \
+            "https://codeload.github.com/apple-oss-distributions/xnu/tar.gz/ac9718fb1af618d5ce8678d0dc6e8a58f252216f"
+          tar -xzf xnu.tar.gz
+          XNUDIR=$(find "$P" -maxdepth 1 -type d -name 'xnu-*' -print -quit)
+          echo "XNUDIR=$XNUDIR" >> "$GITHUB_ENV"
+          curl -L --fail --retry 3 --max-time 120 -o hid.tar.gz \
+            "https://codeload.github.com/apple-oss-distributions/IOHIDFamily/tar.gz/e31e90a24c27ad6cbe981650d12a1a4124065b03"
+          tar -xzf hid.tar.gz
+          HIDDIR=$(find "$P" -maxdepth 1 -type d -name 'IOHIDFamily-*' -print -quit)
+          echo "HIDDIR=$HIDDIR" >> "$GITHUB_ENV"
+          ls "$XNUDIR/iokit/DriverKit" | head
+          ls "$HIDDIR/HIDDriverKit"
+
+      - name: Run iig preflight with prepended IOTypes includes
+        run: |
+          set -eux
+          P="$RUNNER_TEMP/iigpre/attempt1"
+          mkdir -p "$P/HIDDriverKit"
+          cp "$HIDDIR/HIDDriverKit/IOHIDDevice.iig" "$P/HIDDriverKit/"
+          cp "$HIDDIR/HIDDriverKit/IOHIDEventService.iig" "$P/HIDDriverKit/"
+          cp "$HIDDIR/HIDDriverKit/IOHIDInterface.iig" "$P/HIDDriverKit/"
+          cp "$HIDDIR/IOHIDFamily/IOHIDDeviceTypes.h" "$P/HIDDriverKit/"
+          cp "$HIDDIR/IOHIDFamily/IOHIDEventServiceTypes.h" "$P/HIDDriverKit/"
+          python3 - "$P" <<'PY'
+          import sys
+          from pathlib import Path
+          p = Path(sys.argv[1]) / 'HIDDriverKit'
+          for definition in sorted(p.glob('*.iig')):
+              text = definition.read_text()
+              if '#include <DriverKit/IOTypes.h>' not in text[:200]:
+                  definition.write_text('#include <DriverKit/IOTypes.h>\n#include <stddef.h>\n' + text)
+              print('PATCHED', definition.name, definition.stat().st_size)
+          PY
+          IIG="$UNIXNU_TOOLCHAIN/XcodeDefault.xctoolchain/usr/bin/iig"
+          for stem in IOHIDDevice IOHIDEventService IOHIDInterface; do
+            set +e
+            "$IIG" --def "$P/HIDDriverKit/$stem.iig" --header "$P/$stem.h" --impl "$P/$stem.iig.cpp" \
+              --framework-name HIDDriverKit -- -x c++ -std=gnu++2b \
+              -D__IIG=1 -DDRIVERKIT_PRIVATE=1 -DPRIVATE_WIFI_ONLY=1 -DPLATFORM_DriverKit=1 -DKERNEL=1 -D__x86_64__=1 \
+              -DXNU_PLATFORM_DriverKit=1 \
+              -I "$XNUDIR/iokit" -I "$XNUDIR/osfmk" -I "$XNUDIR/bsd" \
+              -I "$XNUDIR/EXTERNAL_HEADERS" -I "$XNUDIR/libkern" -I "$XNUDIR/security" \
+              -I "$XNUDIR/pexpert" -I "$XNUDIR" -I "$HDR" -I "$P" \
+              -I /usr/include/x86_64-linux-gnu -I /usr/include \
+              > "$P/$stem.out" 2>&1
+            RC=$?
+            set -e
+            echo "IIG_RC_$stem=$RC"
+            head -60 "$P/$stem.out" || true
+            if [ "$RC" -ne 0 ]; then
+              tail -80 "$P/$stem.out" || true
+              exit "$RC"
+            fi
+            test -s "$P/$stem.h"
+            echo "IIG_OK_$stem bytes=$(wc -c < "$P/$stem.h")"
+            head -30 "$P/$stem.h"
+          done
+
+      - name: Upload preflight logs and generated headers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iig-preflight-logs
+          path: |
+            ${{ runner.temp }}/iigpre
+          if-no-files-found: ignore
+          retention-days: 3
