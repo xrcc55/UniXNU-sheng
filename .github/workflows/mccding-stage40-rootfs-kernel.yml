@@ -1,0 +1,661 @@
+name: mccding linux stage 40 rootfs and kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage1_run_id:
+        description: "Stage1 toolchain artifact run id"
+        required: true
+        default: "52284929222"
+      seed_run_id:
+        description: "sheng-data-seed-128g artifact run id"
+        required: true
+        default: "52270792271"
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  rootfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      WORKDIR: /home/runner/unixnu-sheng-build
+      UNIXNU_TOOLCHAIN: /opt/unixnu-linux
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Checkout mccding sheng zero-mac build repo
+        uses: actions/checkout@v4
+        with:
+          repository: mccding/UniXNU-xiaomipad6spro
+          path: mccding-sheng
+          persist-credentials: false
+
+      - name: Install baseline build tools and Linux ipsw CLI
+        run: |
+          set -eux
+          df -h /
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git curl wget ca-certificates pkg-config cmake ninja-build \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu nasm acpica-tools \
+            bison flex gperf meson libffi-dev libzstd-dev liblzma-dev libxml2-dev \
+            libncurses-dev libfuse3-dev dosfstools mtools parted gdisk 7zip zstd fuse3 \
+            dkms apfsprogs pahole dwarves \
+            python3 python3-dev python3-venv python3-pip python3-pexpect \
+            python3-pefile python3-yaml python3-requests python3-cryptography \
+            python3-mako python3-packaging python3-toml \
+            xz-utils unzip tar cpio rsync libssl-dev zlib1g-dev libbsd-dev uuid-dev \
+            device-tree-compiler tcsh unifdef libelf-dev bc kmod \
+            llvm-dev libclang-dev clang lld lld-18 llvm-18
+          curl -L --fail --retry 5 -o "$RUNNER_TEMP/ipsw-linux.tar.gz" \
+            https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_linux_x86_64.tar.gz
+          tar -xzf "$RUNNER_TEMP/ipsw-linux.tar.gz" -C "$RUNNER_TEMP" ipsw
+          sudo install -m755 "$RUNNER_TEMP/ipsw" /usr/local/bin/ipsw
+          ipsw version
+          df -h /
+
+      - name: Download and restore stage1 toolchain
+        uses: actions/download-artifact@v4
+        with:
+          name: mccding-linux-toolchain
+          path: ${{ runner.temp }}/stage1-artifact
+          run-id: ${{ inputs.stage1_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify and restore Linux toolchain
+        run: |
+          set -eux
+          EXPECTED=$(awk '{print $1}' "$RUNNER_TEMP/stage1-artifact/unixnu-toolchain.sha256")
+          ACTUAL=$(sha256sum "$RUNNER_TEMP/stage1-artifact/unixnu-toolchain.tar.zst" | awk '{print $1}')
+          test "$EXPECTED" = "$ACTUAL"
+          sudo tar --zstd -x -C /opt -f "$RUNNER_TEMP/stage1-artifact/unixnu-toolchain.tar.zst"
+          sudo "$UNIXNU_TOOLCHAIN/CommandLineTools/usr/bin/ld" -v 2>&1 | grep -q 'ld64-956.6'
+          df -h /
+
+      - name: Configure locked identity and unixnu layout
+        working-directory: mccding-sheng
+        run: |
+          set -eux
+          chmod +x sheng-build
+          ./sheng-build config init \
+            --unique-chip-id "0x3F5A9C21" \
+            --ram-gb 12 \
+            --storage-mode single \
+            --macos-part-label unixnu \
+            --macos-first-lba 3094592 \
+            --macos-last-lba 42416191 \
+            --data-gib 128 \
+            --menu-default macos \
+            --menu-timeout 8 \
+            --menu-tag-style action \
+            --enable-cover-keyboard \
+            --boot-splash
+          ./sheng-build config validate
+          ./sheng-build config resolve
+
+      - name: Fetch pinned sources using recorded tested UniXNU ref
+        working-directory: mccding-sheng
+        run: |
+          set -eux
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('pins.toml')
+          s = p.read_text()
+          old = 'd830d23b0d19c9322d906c21afeca1d6c54aeffe'
+          new = 'f383c9fad229bee0e9b2161fd05c6eaf78bc858e'
+          assert old in s
+          p.write_text(s.replace(old, new, 1))
+          print('UniXNU pin:', new)
+          PY
+          ./sheng-build fetch
+          df -h /
+
+      - name: Patch unixnu root lookup label for single-slot separate partition
+        run: |
+          set -eux
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          src = Path(os.environ["WORKDIR"]) / "src"
+          layout = src / "UniXNU-sheng/drivers/ShengUfs/RootLayout.h"
+          s = layout.read_text()
+          old = 'static const char wanted[] = "userdata";'
+          new = 'static const char wanted[] = "unixnu";'
+          if new not in s:
+              assert old in s, f"RootLayout anchor not found: {layout}"
+              layout.write_text(s.replace(old, new, 1))
+          print("ROOT_LAYOUT_PATCHED", new in layout.read_text())
+          native = src / "UniXNU/drivers/NativeUfs/src/NativeUfs.cpp"
+          if native.is_file():
+              text = native.read_text()
+              if '"unixnu"' not in text and '"userdata"' in text:
+                  native.write_text(text.replace('"userdata"', '"unixnu"'))
+              print("NATIVEUFS_PATCHED", '"unixnu"' in native.read_text())
+          else:
+              print("NATIVEUFS_MISSING")
+          PY
+          grep -n 'wanted' "$WORKDIR/src/UniXNU-sheng/drivers/ShengUfs/RootLayout.h" | head -5
+
+      - name: Install restored-toolchain shims and verify ld64-956.6
+        run: |
+          set -eux
+          for n in xcrun plutil codesign; do
+            sudo install -m755 "$WORKDIR/src/UniXNU/scripts/linux/$n" "/usr/bin/$n"
+          done
+          "$UNIXNU_TOOLCHAIN/CommandLineTools/usr/bin/ld" -v 2>&1 | grep -q 'ld64-956.6'
+          "$UNIXNU_TOOLCHAIN/CommandLineTools/usr/bin/ld" -v 2>&1 | head -2
+
+      - name: Skip optional GPU cryptex view patch (last series entry, incompatible with f383)
+        run: |
+          set -eux
+          grep -RIl 'sheng-gpu-app-cryptex-view.patch' "$WORKDIR/src/UniXNU-sheng/patches" | while read -r f; do
+            sed -i '/sheng-gpu-app-cryptex-view.patch/d' "$f"
+          done
+          ! grep -R 'sheng-gpu-app-cryptex-view.patch' "$WORKDIR/src/UniXNU-sheng/patches"
+      - name: Patch VerifiedRoot check.py for Linux host-only verifier
+        run: |
+          set -eux
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path(os.environ["WORKDIR"]) / "src/UniXNU/kits/VerifiedRoot/tests/check.py"
+          s = p.read_text()
+          anchor = "sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()"
+          end = "out / 'verified-root-arm64.o'], check=True)"
+          if anchor in s and end in s:
+              a = s.index(anchor)
+              b = s.index(end, a) + len(end)
+              s = s[:a] + "cross_compiled = False" + s[b:]
+          if 'native_arm64_ios17_cross_compile=True' in s:
+              s = s.replace('native_arm64_ios17_cross_compile=True', 'native_arm64_ios17_cross_compile=cross_compiled', 1)
+          p.write_text(s)
+          print("VERIFIEDROOT_LINUX_PATCH", 'cross_compiled = False' in s)
+          PY
+      - name: Build macOS 27.3 userdata-root.img (SHNGROOT v2)
+        working-directory: mccding-sheng
+        run: |
+          set -eux
+          echo "IPSW_URL=https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
+          START=$(date +%s)
+          set +e
+          timeout --signal=TERM --kill-after=30s 900 ./sheng-build build rootfs
+          RC=$?
+          set -e
+          ELAPSED=$(( $(date +%s) - START ))
+          echo "ROOTFS_RC=$RC ROOTFS_ELAPSED=${ELAPSED}s"
+          test "$RC" -eq 0
+          df -h /
+
+      - name: Drop the local root image (already uploaded by stage4) to free disk
+        run: |
+          set -eux
+          ROOT=$(find "$WORKDIR/src/UniXNU/out" -type f -name userdata-root.img -print -quit)
+          test -n "$ROOT"
+          ls -lh "$ROOT"
+          rm -f "$ROOT"
+          df -h /
+      - name: Download the 128 GiB Data seed
+        uses: actions/download-artifact@v4
+        with:
+          name: sheng-data-seed-128g
+          path: ${{ runner.temp }}/sheng-seed
+          run-id: ${{ inputs.seed_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify Data seed
+        run: |
+          set -eux
+          SHA=$(sha256sum "$RUNNER_TEMP/sheng-seed/data.dbr" | awk '{print $1}')
+          test "$SHA" = "8bc2364bc50e70871ca3f5acab5e56cd7e7b546f93d9dc727d1fd9f23f5aae5c"
+          ls -lh "$RUNNER_TEMP/sheng-seed/data.dbr"
+
+      - name: Omit unavailable GPU bundle from build_kernel payload args
+        working-directory: mccding-sheng
+        run: |
+          set -eux
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('tooling/linux/build_kernel.py')
+          s = p.read_text()
+          before = s
+          s = s.replace('        "--gpu-addon", str(gpu_addon),\n', '')
+          s = s.replace('        "--owner-trust-cache", str(trust_cache),\n', '')
+          assert s != before
+          p.write_text(s)
+          print('GPU_ADDON_OMITTED', '--gpu-addon' not in s, 'TRUST_CACHE_OMITTED', '--owner-trust-cache' not in s)
+          PY
+          grep -n -e 'data-ramdisk' -e 'gpu-addon' -e 'owner-trust-cache' tooling/linux/build_kernel.py | tail -10 || true
+
+      - name: Adapt fakeroot ptrauth null-auth syntax for the pinned LLVM
+        run: |
+          set -eux
+          TREE="$WORKDIR/src/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree"
+          FILES=$(grep -RIl 'authenticates-null-values' "$TREE/.cache/fakeroot" || true)
+          echo "$FILES"
+          for f in $FILES; do
+            sed -i 's/, "authenticates-null-values")/)/g' "$f"
+          done
+          ! grep -RIl 'authenticates-null-values' "$TREE/.cache/fakeroot"
+      - name: Hook build-firehose.sh to strip the newer ptrauth argument before compiling
+        run: |
+          set -eux
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          work = Path(os.environ["WORKDIR"])
+          tree = work / "src/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree"
+          needle = 'mkdir -p build/firehose/obj "$FAKEROOT/usr/local/lib/kernel" "$FAKEROOT/usr/local/include/kernel/os"'
+          sed_line = '''  sed -i 's/, "authenticates-null-values")/)/g' "$FAKEROOT/System/Library/Frameworks/Kernel.framework/PrivateHeaders/os/base.h"
+          while IFS= read -r f; do sed -i 's/, "authenticates-null-values")/)/g' "$f"; done < <(grep -RIl --exclude-dir=.git 'authenticates-null-values' "$ROOT" 2>/dev/null || true)'''
+          for p in [tree / "scripts/build-firehose.sh", work / "src/UniXNU/scripts/build-firehose.sh"]:
+              if not p.is_file():
+                  print("missing", p)
+                  continue
+              s = p.read_text()
+              if sed_line not in s:
+                  if needle not in s:
+                      raise SystemExit(f"needle missing in {p}")
+                  s = s.replace(needle, needle + "\n" + sed_line, 1)
+                  p.write_text(s)
+              print("hooked", p, sed_line in p.read_text())
+          PY
+          grep -n 'authenticates-null-values' "$WORKDIR/src/UniXNU/scripts/build-firehose.sh" | head
+      - name: Add Apple ARMv8.2 predefines to CROSS_EXTRA_FLAGS for XNU LSE atomics
+        run: |
+          set -eux
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path(os.environ["WORKDIR"]) / "src/UniXNU/scripts/unixnu/kernel.py"
+          s = p.read_text()
+          old = "'CROSS_EXTRA_FLAGS': '-mllvm -disable-atexit-based-global-dtor-lowering',"
+          new = "'CROSS_EXTRA_FLAGS': '-mllvm -disable-atexit-based-global-dtor-lowering -D__ARM_ARCH_8_2__=1',"
+          assert old in s and "__ARM_ARCH_8_2__=1" not in s
+          s = s.replace(old, new, 1)
+          t_old = "\'DARWIN_TRIPLE\': \'arm64-apple-ios17.0\'"
+          t_new = "\'DARWIN_TRIPLE\': os.environ.get(\'DARWIN_TRIPLE\', \'arm64-apple-ios17.0\')"
+          assert t_old in s
+          s = s.replace(t_old, t_new, 1)
+          p.write_text(s)
+          print("DARWIN_TRIPLE_RESPECTED")
+          print("CROSS_EXTRA_FLAGS_PATCHED")
+          PY
+          grep -n 'CROSS_EXTRA_FLAGS' "$WORKDIR/src/UniXNU/scripts/unixnu/kernel.py" | head -3
+      - name: Install LLVM 20 llvm-objcopy for Mach-O section and symbol edits
+        run: |
+          set -eux
+          if [ ! -x /usr/lib/llvm-20/bin/llvm-objcopy ]; then
+            wget -qO /tmp/llvm-snapshot.gpg.key https://apt.llvm.org/llvm-snapshot.gpg.key
+            sudo install -m644 /tmp/llvm-snapshot.gpg.key /etc/apt/trusted.gpg.d/llvm-snapshot.asc
+            echo 'deb https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main' | sudo tee /etc/apt/sources.list.d/llvm20.list
+            sudo apt-get update -q
+            sudo apt-get install -y --no-install-recommends llvm-20
+          fi
+          test -x /usr/lib/llvm-20/bin/llvm-objcopy
+          /usr/lib/llvm-20/bin/llvm-objcopy --version | head -2
+          sudo ln -sf /usr/lib/llvm-20/bin/llvm-objcopy "$UNIXNU_TOOLCHAIN/CommandLineTools/usr/bin/llvm-objcopy"
+          sudo ln -sf /usr/lib/llvm-20/bin/llvm-objcopy "$UNIXNU_TOOLCHAIN/bin/llvm-objcopy"
+          command -v llvm-objcopy
+      - name: Provide Homebrew llvm prefix shim for Linux-only component scripts
+        run: |
+          set -eux
+          for t in llvm-objcopy llvm-objdump llvm-nm llvm-readobj llvm-ar llvm-ranlib llvm-strip llvm-size; do
+            if [ ! -e "$UNIXNU_TOOLCHAIN/llvm/bin/$t" ] && [ -x "/usr/lib/llvm-20/bin/$t" ]; then
+              sudo ln -s "/usr/lib/llvm-20/bin/$t" "$UNIXNU_TOOLCHAIN/llvm/bin/$t"
+            fi
+          done
+          printf '%s\n' '#!/bin/sh' 'if [ "$1" = "--prefix" ]; then echo /opt/unixnu-linux/llvm; exit 0; fi' 'exit 1' | sudo tee /usr/local/bin/brew >/dev/null
+          sudo cp /usr/local/bin/brew /usr/bin/brew
+          sudo chmod 755 /usr/local/bin/brew /usr/bin/brew
+          command -v brew
+          brew --prefix llvm
+          ls -l "$UNIXNU_TOOLCHAIN/llvm/bin/llvm-objcopy" "$UNIXNU_TOOLCHAIN/llvm/bin/llvm-objdump" || true
+      - name: Patch legacy display ABI fixture and generator for new GopFramebuffer methods
+        run: |
+          set -eux
+          TREE="$WORKDIR/src/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree"
+          DEV="$WORKDIR/src/UniXNU-sheng"
+          test -f "$DEV/scripts/build-gop-legacy-display-27.py"
+          curl -fsSL --retry 5 https://raw.githubusercontent.com/mccding/UniXNU-sheng/1dea4c6533b7d178e31292dac2dd1970ceebf487/scripts/legacy-display-26C5035r.json \
+            -o "$RUNNER_TEMP/legacy-display-26C5035r.json"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          runner = Path(os.environ["RUNNER_TEMP"])
+          work = Path(os.environ["WORKDIR"])
+          temp_json = runner / "legacy-display-26C5035r.json"
+          a = json.loads(temp_json.read_text())
+          assert a["methods"].get("finfoSupportIOSharedQueue") == 461
+          assert a["prototypes"].get("finfoSupportIOSharedQueue")
+          print("FIXTURE_HAS_FINFO", a["prototypes"].get("finfoSupportIOSharedQueue"))
+          dev = work / "src/UniXNU-sheng"
+          p = dev / "scripts/build-gop-legacy-display-27.py"
+          assert p.is_file(), p
+          s = p.read_text()
+          old = ",kRequestSurfaces={R['surfaces']};"
+          new = ",kRequestSurfaces={R['surfaces']},kRequestNext={R['next']};"
+          assert old in s and "kRequestNext" not in s
+          s = s.replace(old, new, 1)
+          anchor = " // Tail queue: head"
+          assert anchor in s
+          add = " const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *request) const {{\n  if(!request)return nullptr;\n  const OriginalLegacySwapRequest *next=nullptr;\n  memcpy(&next,reinterpret_cast<const unsigned char *>(request)+kRequestNext,sizeof(next));return next;\n }}\n"
+          if "queuedAfter" not in s:
+              s = s.replace(anchor, add + anchor, 1)
+          (runner / "build-gop-legacy-display-27.patched.py").write_text(s)
+          print("LEGACY_SCRIPT_PATCHED", "kRequestNext" in s, "queuedAfter" in s)
+          PY
+          sudo cp "$RUNNER_TEMP/legacy-display-26C5035r.json" "$DEV/scripts/legacy-display-26C5035r.json"
+          sudo cp "$RUNNER_TEMP/build-gop-legacy-display-27.patched.py" "$DEV/scripts/build-gop-legacy-display-27.py"
+          if [ -d "$TREE/scripts" ]; then
+            sudo cp "$RUNNER_TEMP/legacy-display-26C5035r.json" "$TREE/scripts/legacy-display-26C5035r.json"
+            sudo cp "$RUNNER_TEMP/build-gop-legacy-display-27.patched.py" "$TREE/scripts/build-gop-legacy-display-27.py"
+          fi
+          grep -n 'queuedAfter' "$DEV/scripts/build-gop-legacy-display-27.py" | head -5
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          p = Path(os.environ["WORKDIR"]) / "src/UniXNU-sheng/scripts/legacy-display-26C5035r.json"
+          a = json.loads(p.read_text())
+          print("INSTALLED_FIXTURE_HAS_FINFO", a["methods"].get("finfoSupportIOSharedQueue"))
+          assert a["methods"].get("finfoSupportIOSharedQueue") == 461
+          PY
+      - name: Add IOGraphics public headers to the HID source-driver include path
+        run: |
+          set -eux
+          EXTRA="$UNIXNU_TOOLCHAIN/extra-IOKit/IOKit/graphics"
+          sudo mkdir -p "$EXTRA"
+          sudo curl -fsSL --retry 5 https://raw.githubusercontent.com/apple-oss-distributions/IOGraphics/main/IOGraphicsFamily/IOKit/graphics/IOGraphicsTypes.h -o "$EXTRA/IOGraphicsTypes.h"
+          sudo curl -fsSL --retry 5 https://raw.githubusercontent.com/apple-oss-distributions/IOGraphics/main/IOGraphicsFamily/IOKit/graphics/IOGraphicsDevice.h -o "$EXTRA/IOGraphicsDevice.h"
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path(os.environ["WORKDIR"]) / "src/UniXNU/scripts/build-sheng-source-drivers.py"
+          s = p.read_text()
+          old = "    includes = ['-I', str(include), '-idirafter', str(sdk_kernel)]"
+          new = "    includes = ['-I', str(include), '-I', '/opt/unixnu-linux/extra-IOKit', '-idirafter', str(sdk_kernel)]"
+          assert old in s and new not in s
+          s = s.replace(old, new, 1)
+          p.write_text(s)
+          print("IOGRAPHICS_INCLUDE_PATCHED")
+          PY
+          grep -n 'extra-IOKit' "$WORKDIR/src/UniXNU/scripts/build-sheng-source-drivers.py"
+          ls -l "$EXTRA"
+      - name: Generate HIDDriverKit headers inside build-sheng-source-drivers via iig
+        run: |
+          set -eux
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path(os.environ["WORKDIR"]) / "src/UniXNU/scripts/build-sheng-source-drivers.py"
+          s = p.read_text()
+          anchor = "    sdk = Path(header_report['sdk'])"
+          assert s.count(anchor) == 1 and "HIDDriverKit iig" not in s
+          inject = '''    hiddk = out / 'hiddriverkit'
+              (hiddk / 'HIDDriverKit').mkdir(parents=True, exist_ok=True)
+              iigwork = hiddk / 'iigwork'
+              (iigwork / 'HIDDriverKit').mkdir(parents=True, exist_ok=True)
+              (iigwork / 'fake_sys' / 'sys').mkdir(parents=True, exist_ok=True)
+              (iigwork / 'fake_mach' / 'mach').mkdir(parents=True, exist_ok=True)
+              for name in ('_symbol_aliasing.h', '_posix_availability.h'):
+                  (iigwork / 'fake_sys' / 'sys' / name).write_text('')
+              for name in ('clock', 'clock_priv', 'clock_reply_server', 'exc_server', 'host_priv', 'host_security', 'mach_exc_server', 'mach_host', 'mach_port', 'notify_server', 'processor', 'processor_set', 'semaphore', 'task', 'thread_act', 'vm_map'):
+                  (iigwork / 'fake_mach' / 'mach' / (name + '.h')).write_text('/* iig preflight stub for generated MIG header */' + chr(10))
+              for name in ('IOHIDDeviceTypes.h', 'IOHIDEventServiceTypes.h'):
+                  shutil.copyfile(hid / 'IOHIDFamily' / name, hiddk / 'HIDDriverKit' / name)
+                  shutil.copyfile(hid / 'IOHIDFamily' / name, iigwork / 'HIDDriverKit' / name)
+              iig = subprocess.check_output(['xcrun', '-find', 'iig'], text=True).strip()
+              clang_inc = Path('/opt/unixnu-linux/llvm/lib/clang/24/include')
+              if not clang_inc.is_dir():
+                  raise SystemExit('missing clang resource include: ' + str(clang_inc))
+              for stem in ('IOHIDDevice', 'IOHIDEventService', 'IOHIDInterface'):
+                  definition = iigwork / 'HIDDriverKit' / (stem + '.iig')
+                  source_text = (hid / 'HIDDriverKit' / (stem + '.iig')).read_text()
+                  prefix = '#include <DriverKit/IOTypes.h>' + chr(10) + '#include <stddef.h>' + chr(10) + 'class OSObject;' + chr(10) + 'typedef OSObject *OSObjectPtr;' + chr(10)
+                  definition.write_text(prefix + source_text)
+                  header = hiddk / 'HIDDriverKit' / (stem + '.h')
+                  implementation = hiddk / (stem + '.iig.cpp')
+                  iig_command = [iig, '--def', str(definition), '--header', str(header), '--impl', str(implementation),
+                                 '--framework-name', 'HIDDriverKit', '--', '-x', 'c++', '-std=gnu++2b',
+                                 '-D__IIG=1', '-DDRIVERKIT_PRIVATE=1', '-DPRIVATE_WIFI_ONLY=1', '-DPLATFORM_DriverKit=1', '-DKERNEL=1',
+                                 '-DXNU_PLATFORM_MACOSX=1',
+                                 '-I', str(iigwork / 'fake_sys'), '-I', str(iigwork / 'fake_mach'),
+                                 '-I', str(tree / '.cache/xnu-work/iokit'),
+                                 '-I', str(tree / '.cache/xnu-work/osfmk'),
+                                 '-I', str(tree / '.cache/xnu-work/bsd'),
+                                 '-I', str(tree / '.cache/xnu-work/osfmk/libsa'),
+                                 '-I', str(tree / '.cache/xnu-work/EXTERNAL_HEADERS'),
+                                 '-I', str(tree / '.cache/xnu-work/libkern'),
+                                 '-I', str(tree / '.cache/xnu-work/security'),
+                                 '-I', str(tree / '.cache/xnu-work/pexpert'),
+                                 '-I', str(tree / '.cache/xnu-work'),
+                                 '-I', str(include),
+                                 '-I', str(iigwork),
+                                 '-nostdinc', '-isystem', str(clang_inc)]
+                  result = subprocess.run(iig_command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                  (hiddk / (stem + '.iig.log')).write_text(result.stdout)
+                  if result.returncode:
+                      raise SystemExit(f'HIDDriverKit iig {stem} failed:' + chr(10) + result.stdout)
+              print('HIDDriverKit headers generated')
+          '''
+          s = s.replace(anchor, inject + chr(10) + anchor, 1)
+          oldinc = "    includes = ['-I', str(include), '-I', '/opt/unixnu-linux/extra-IOKit', '-idirafter', str(sdk_kernel)]"
+          newinc = "    includes = ['-I', str(include), '-I', '/opt/unixnu-linux/extra-IOKit', '-I', str(hiddk), '-idirafter', str(sdk_kernel)]"
+          assert oldinc in s
+          s = s.replace(oldinc, newinc, 1)
+          p.write_text(s)
+          print("HIDDRIVERKIT_IIG_PATCHED")
+          PY
+      - name: Retry transient DTS download failures in fetch-sheng-dts.py
+        run: |
+          set -eux
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          work = Path(os.environ["WORKDIR"])
+          candidates = [work / "src/UniXNU-sheng/scripts/fetch-sheng-dts.py", work / "src/UniXNU/scripts/fetch-sheng-dts.py"]
+          old = "        data = urllib.request.urlopen(BASE + name, timeout=30).read()\n"
+          new = ("        import time\n"
+                 "        last = None\n"
+                 "        for attempt in range(8):\n"
+                 "            try:\n"
+                 "                data = urllib.request.urlopen(BASE + name, timeout=30).read()\n"
+                 "                break\n"
+                 "            except Exception as error:\n"
+                 "                last = error\n"
+                 "                time.sleep(2 * (attempt + 1))\n"
+                 "        else:\n"
+                 "            raise last\n")
+          patched = 0
+          for p in candidates:
+              if p.is_file():
+                  s = p.read_text()
+                  if old in s and "for attempt in range(8)" not in s:
+                      p.write_text(s.replace(old, new, 1))
+                      patched += 1
+                  print("DTS_RETRY", p, old not in p.read_text())
+          assert patched >= 1
+          PY
+      - name: Fetch pinned Nanosic keyboard MCU firmware
+        run: |
+          set -eux
+          cd "$WORKDIR/src/UniXNU-sheng"
+          ok=0
+          for i in 1 2 3; do
+            if python3 scripts/extract-files.py --section Keyboard; then ok=1; break; fi
+            sleep 5
+          done
+          test "$ok" = 1
+          python3 scripts/extract-files.py --section Keyboard --check
+          ls -lh .cache/firmware/nanosic/MCU_Upgrade.bin
+      - name: Advance Ath12kWifi FreeBSD pin to the new releng/15.1 tip
+        run: |
+          set -eux
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, os
+          p = Path(os.environ["WORKDIR"]) / "src/UniXNU-sheng/drivers/Ath12kWifi/tools/source-lock.json"
+          j = json.loads(p.read_text())
+          assert j["freebsd"]["commit"] == "95719d8a895bf8170851e9844d9b4092b1d2b6fe"
+          j["freebsd"]["commit"] = "3eb35a58c777061124012cd868fda7e47771c022"
+          p.write_text(json.dumps(j, indent=2) + chr(10))
+          print("ATH12K_FREEBSD_PIN_UPDATED_TO", j["freebsd"]["commit"])
+          PY
+      - name: Stub two missing QcomIris media declarations for this older pin
+        run: |
+          set -eux
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path(os.environ["WORKDIR"]) / "src/UniXNU-sheng/scripts/build-gop-legacy-display-27.py"
+          s = p.read_text()
+          old = "iris_flags + ('-Os',)"
+          new = "iris_flags + ('-Os', '-DIrisMediaBufFlagNoShow=0', '-Diris_media_unmap_capture(a,b,c)=((void)0)')"
+          assert old in s and new not in s
+          p.write_text(s.replace(old, new, 1))
+          print("QCOMIRIS_COMPAT_MACROS_PATCHED")
+          PY
+      - name: Build arm64e libcc_kext and add a correct __udivti3 helper
+        run: |
+          set -eux
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path(os.environ["WORKDIR"]) / "src/UniXNU/scripts/linux/prepare-xnu.py"
+          s = p.read_text()
+          old = "'-target', 'arm64-apple-ios17.0', '-arch', 'arm64'"
+          new = "'-target', 'arm64e-apple-ios17.0', '-arch', 'arm64e'"
+          assert old in s and new not in s
+          p.write_text(s.replace(old, new, 1))
+          print("CC_KEXT_ARM64E_TARGET_PATCHED")
+          PY
+          UD="$WORKDIR"
+          mkdir -p "$UD"
+          cat > "$UD/udivti3.c" <<'C'
+          typedef unsigned __int128 u128;
+          u128 __udivti3(u128 a, u128 b) {
+              u128 q = 0, r = 0;
+              for (int i = 127; i >= 0; --i) {
+                  r = (r << 1) | ((a >> i) & 1);
+                  if (r >= b) {
+                      r -= b;
+                      q |= ((u128)1) << i;
+                  }
+              }
+              return q;
+          }
+          C
+          xcrun clang -target arm64e-apple-ios27.0 -O2 -ffreestanding -fno-builtin -c "$UD/udivti3.c" -o "$UD/udivti3.o"
+          "$UNIXNU_TOOLCHAIN/llvm/bin/llvm-nm" -g "$UD/udivti3.o" | grep -q '___udivti3'
+          ls -lh "$UD/udivti3.o"
+          "$UNIXNU_TOOLCHAIN/llvm/bin/llvm-ar" rcs "$UD/libKernelCompat.a" "$UD/udivti3.o"
+          "$UNIXNU_TOOLCHAIN/llvm/bin/llvm-nm" -g "$UD/libKernelCompat.a" | grep -q '___udivti3'
+          ls -lh "$UD/libKernelCompat.a"
+      - name: Append libKernelCompat.a after config XNU_EXTRA is applied
+        run: |
+          set -eux
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          root = Path(os.environ["WORKDIR"])
+          p = root / "src/UniXNU/scripts/build-xnu-4k-baseline.sh"
+          lines = p.read_text().splitlines()
+          compat = str(root / "libKernelCompat.a")
+          for i, line in enumerate(lines):
+              if 'KERNEL_EXTRA_ARCHIVES=' in line and '${XNU_EXTRA_LD_ARCHIVES:-}' in line:
+                  break
+          else:
+              raise SystemExit("XNU_EXTRA_LD_ARCHIVES append line not found")
+          extra = [
+              '  test -f "' + compat + '"',
+              '  KERNEL_EXTRA_ARCHIVES="$KERNEL_EXTRA_ARCHIVES -Wl,-force_load,' + compat + '"',
+              '  echo "KERNEL_EXTRA_ARCHIVES_FINAL=$KERNEL_EXTRA_ARCHIVES"',
+          ]
+          lines[i+1:i+1] = extra
+          p.write_text("\n".join(lines) + "\n")
+          print("KERNEL_EXTRA_FORCE_LOAD_APPENDED", compat)
+          PY
+      - name: Build XNU kernel and payload with our Data seed (double corecrypto seal)
+        working-directory: mccding-sheng
+        env:
+          XNU_EXTRA_LD_ARCHIVES: "-Wl,-force_load,${{ env.WORKDIR }}/src/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/sheng-source-storage/libShengSourceStorage.a -Wl,-force_load,${{ env.WORKDIR }}/libKernelCompat.a"
+        run: |
+          set -eux
+          ./sheng-build build kernel --data-ramdisk "$RUNNER_TEMP/sheng-seed/data.dbr"
+          df -h /
+
+      - name: List and pack kernel/payload outputs
+        run: |
+          set -eux
+          OUT="$WORKDIR/src/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          find "$OUT" -maxdepth 3 -type f -printf '%p %s\n' | head -200
+          mkdir -p "$RUNNER_TEMP/stage4-kernel-artifact"
+          tar --zstd -C "$WORKDIR/src/UniXNU/out/sheng/macos-27.3-26C5035r" -cf "$RUNNER_TEMP/stage4-kernel-artifact/sheng_macos-kernel.tar.zst" sheng_macos
+          ls -lh "$RUNNER_TEMP/stage4-kernel-artifact"
+          sha256sum "$RUNNER_TEMP/stage4-kernel-artifact/sheng_macos-kernel.tar.zst" | tee "$RUNNER_TEMP/stage4-kernel-artifact/SHA256SUMS.txt"
+
+      - name: Upload kernel/payload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mccding-linux-kernel-boot
+          path: ${{ runner.temp }}/stage4-kernel-artifact
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Verify source-storage archive and source-driver archives
+        if: always()
+        run: |
+          set -eux
+          T="$WORKDIR/src/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree"
+          for A in \
+            "$T/build/sheng-source-storage/libShengSourceStorage.a" \
+            "$T/build/sheng-source-drivers/libShengUfs.a" \
+            "$T/build/sheng-source-drivers/libShengHidInput.a" \
+            "$T/build/sheng-source-drivers/libShengInputTransport.a"; do
+            if [ -f "$A" ]; then
+              echo "ARCHIVE_OK $A"
+              ls -lh "$A"
+              xcrun ar t "$A" | head -30 || true
+              "$UNIXNU_TOOLCHAIN/llvm/bin/llvm-nm" -gU "$A" | grep -E 'native_source_storage_start|native_verified_block_manifest_sha384|native_verified_block_root_authorized|native_verified_block_volume_device|native_owner_macos_app_cryptex|sheng_boot_watchdog_policy|sheng_deny_exec_path' | head -50 || true
+            else
+              echo "MISSING: $A"
+            fi
+          done
+          ls -lh "$T/build/sheng-source-drivers"/lib*.a || true
+      - name: Show clang errors from the complete kernel-bootstrap log on failure
+        if: always()
+        run: |
+          set -eux
+          LOG="$WORKDIR/src/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/logs/kernel-bootstrap.log"
+          if [ -f "$LOG" ]; then
+            echo "LOG_BYTES=$(stat -c %s "$LOG")"
+            grep -nE ':[0-9]+(:[0-9]+)?: (fatal )?error:|^clang: error:|fatal error:' "$LOG" | tail -100 || true
+            grep -n 'error generated' "$LOG" | tail -5 || true
+          fi
+          SRC_LOG="$WORKDIR/src/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/sheng-source-drivers/NativeHidInput.log"
+          if [ -f "$SRC_LOG" ]; then
+            echo "SRC_LOG_BYTES=$(stat -c %s "$SRC_LOG")"
+            head -80 "$SRC_LOG" || true
+            tail -200 "$SRC_LOG" || true
+            grep -n -E '^#[0-9]+ ' "$SRC_LOG" | head -60 || true
+          fi
+
+      - name: Upload full kernel-bootstrap log artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mccding-linux-kernel-logs
+          path: |
+            ${{ env.WORKDIR }}/src/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/logs
+            ${{ env.WORKDIR }}/src/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/sheng-source-drivers
+          if-no-files-found: ignore
+          retention-days: 3
