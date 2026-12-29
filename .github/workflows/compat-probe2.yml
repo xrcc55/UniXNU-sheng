@@ -1,0 +1,49 @@
+name: mccding compat probe 2
+
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download stage1 toolchain
+        uses: actions/download-artifact@v4
+        with:
+          name: mccding-linux-toolchain
+          path: ${{ runner.temp }}/tf
+          run-id: 52284929222
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compile udivti3 to assembly and inspect symbol definition
+        run: |
+          set -eux
+          sudo tar --zstd -x -C /opt -f "$RUNNER_TEMP/tf/unixnu-toolchain.tar.zst"
+          cat > "$RUNNER_TEMP/u.c" <<'C'
+          typedef unsigned __int128 u128;
+          u128 __udivti3(u128 a, u128 b) {
+              u128 q = 0, r = 0;
+              for (int i = 127; i >= 0; --i) {
+                  r = (r << 1) | ((a >> i) & 1);
+                  if (r >= b) {
+                      r -= b;
+                      q |= ((u128)1) << i;
+                  }
+              }
+              return q;
+          }
+          C
+          /opt/unixnu-linux/llvm/bin/clang-24 -target arm64e-apple-ios27.0 -O2 -ffreestanding -fno-builtin -S "$RUNNER_TEMP/u.c" -o "$RUNNER_TEMP/u.s"
+          echo "=== symbols/directives in assembly"
+          grep -nE 'globl|udivti3|\.type|bl[[:space:]]' "$RUNNER_TEMP/u.s" | head -200 || true
+          echo "=== assembly head"
+          head -120 "$RUNNER_TEMP/u.s"
+          echo "=== available llvm tools"
+          ls /opt/unixnu-linux/llvm/bin | head -100 || true
+          echo "=== try llvm-nm candidates"
+          for p in /usr/bin/llvm-nm /usr/lib/llvm-*/bin/llvm-nm /opt/unixnu-linux/llvm/bin/*nm*; do [ -x "$p" ] && echo "$p"; done || true
+          command -v llvm-nm || true
