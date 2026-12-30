@@ -33,6 +33,8 @@ EOF
 }
 
 DEVICE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# [experiment 2026-12-30] QcomCamera AE/AWB temporal smoothing (3:1 previous:new)
+python3 "$DEVICE/scripts/patch-camera-awb-smooth.py"
 OS_RAW=""
 UNIXNU_ARG="${UNIXNU_ROOT:-}"
 PAGE_SIZE_RAW=""
