@@ -1,0 +1,160 @@
+name: camera awbsmooth3 ubuntu kernel 17 (v1.1.2)
+permissions:
+  actions: read
+  contents: read
+jobs:
+  userdata:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      UNIXNU_TOOLCHAIN: /opt/unixnu-linux
+      IPSW_URL: https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw
+    steps:
+    - name: Free disk space
+      uses: jlumbroso/free-disk-space@main
+      with:
+        tool-cache: false
+        android: true
+        dotnet: true
+        haskell: true
+        large-packages: true
+        docker-images: true
+        swap-storage: true
+    - name: Checkout official UniXNU core at v1.1.1 pin
+      uses: actions/checkout@v4
+      with:
+        repository: UniXNU/UniXNU
+        ref: 114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197
+        path: UniXNU
+        submodules: recursive
+    - name: Checkout official UniXNU-sheng at v1.1.1
+      uses: actions/checkout@v4
+      with:
+        repository: xrcc55/UniXNU-sheng
+        ref: official-v112-camera-awbsmooth3
+        path: UniXNU-sheng
+        submodules: recursive
+    - name: Checkout official companion uefi-sheng
+      uses: actions/checkout@v4
+      with:
+        repository: UniXNU/uefi-sheng
+        ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+        path: uefi-sheng
+        submodules: false
+    - name: Checkout official NativeMetal companion
+      uses: actions/checkout@v4
+      with:
+        repository: UniXNU/NativeMetal
+        ref: 2ff51c48d99817a3ae586108388e8a3af4cd219b
+        path: NativeMetal
+        submodules: false
+    - name: Install baseline build tools and Linux ipsw CLI
+      run: "set -eux\ndf -h /\nsudo apt-get update\nsudo apt-get install -y --no-install-recommends \\\n  build-essential git curl wget ca-certificates pkg-config cmake ninja-build \\\n  gcc-aarch64-linux-gnu g++-aarch64-linux-gnu nasm acpica-tools \\\n  bison flex gperf meson libffi-dev libzstd-dev liblzma-dev libxml2-dev \\\n  libncurses-dev libfuse3-dev dosfstools mtools parted gdisk 7zip zstd fuse3 \\\n  dkms apfsprogs pahole dwarves \\\n  python3 python3-dev python3-venv python3-pip python3-pexpect \\\n  python3-pefile python3-yaml python3-requests python3-cryptography \\\n  python3-mako python3-packaging python3-toml \\\n  xz-utils unzip tar cpio rsync libssl-dev zlib1g-dev libbsd-dev uuid-dev \\\n  device-tree-compiler tcsh unifdef libelf-dev bc kmod \\\n  llvm-dev libclang-dev clang lld lld-18 llvm-18\ncurl -L --fail --retry 5 -o \"$RUNNER_TEMP/ipsw-linux.tar.gz\" \\\n  https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_linux_x86_64.tar.gz\ntar -xzf \"$RUNNER_TEMP/ipsw-linux.tar.gz\" -C \"$RUNNER_TEMP\" ipsw\nsudo install -m755 \"$RUNNER_TEMP/ipsw\" /usr/local/bin/ipsw\nipsw version\ndf -h /\n"
+    - name: Download and restore stage1 Linux toolchain
+      uses: actions/download-artifact@v4
+      with:
+        name: mccding-linux-toolchain
+        path: ${{ runner.temp }}/stage1-artifact
+        run-id: 52284929222
+        github-token: ${{ secrets.GITHUB_TOKEN }}
+    - name: Verify and restore Linux toolchain
+      run: 'set -eux
+
+        EXPECTED=$(awk ''{print $1}'' "$RUNNER_TEMP/stage1-artifact/unixnu-toolchain.sha256")
+
+        ACTUAL=$(sha256sum "$RUNNER_TEMP/stage1-artifact/unixnu-toolchain.tar.zst" | awk ''{print $1}'')
+
+        test "$EXPECTED" = "$ACTUAL"
+
+        sudo tar --zstd -x -C /opt -f "$RUNNER_TEMP/stage1-artifact/unixnu-toolchain.tar.zst"
+
+        sudo "$UNIXNU_TOOLCHAIN/CommandLineTools/usr/bin/ld" -v 2>&1 | grep -q ''ld64-956.6''
+
+        df -h /
+
+        '
+    - name: Install restored-toolchain shims
+      run: "set -eux\nfor n in xcrun plutil codesign; do\n  sudo install -m755 \"$PWD/UniXNU/scripts/linux/$n\" \"/usr/bin/$n\"\ndone\n\"$UNIXNU_TOOLCHAIN/CommandLineTools/usr/bin/ld\" -v 2>&1 | head -2\n"
+    - name: Apply Linux AEA decryption via ipsw CLI (string-safe patch)
+      run: "set -eux\npython3 - <<'PY'\nfrom pathlib import Path\np = Path(\"UniXNU/scripts/unixnu/ipsw.py\")\ns = p.read_text()\nold = (\"    if platform.system() != 'Darwin':\\n\"\n       \"        raise Error(f'{path.name} is AEA encrypted; decrypting it needs macOS /usr/bin/aea')\\n\")\nif old in s:\n    new = (\"    if platform.system() != 'Darwin':\\n\"\n           \"        ipsw = tool('ipsw', 'install blacktop/ipsw Linux binary to decrypt .dmg.aea on Linux')\\n\"\n           \"        log(f'ipsw: decrypting {path.name} on Linux via ipsw fw aea')\\n\"\n           \"        result = subprocess.run([ipsw, 'fw', 'aea', str(path), '--output', str(path.parent)], capture_output=True, text=True)\\n\"\n           \"        if result.returncode or not out.is_file():\\n\"\n           \"            raise Error(f'ipsw fw aea failed for {path.name}: {result.stderr.strip()[-300:]}')\\n\"\n           \"        source = json.loads(path.with_suffix(path.suffix + '.json').read_text())\\n\"\n           \"        record.write_text(json.dumps({'member': source.get('member'), 'aea_sha256': source.get('sha256'),\\n\"\n           \"                                      'size': out.stat().st_size, 'sha256': sha256_file(out)}, indent=2) + '\\\\n')\\n\"\n           \"        return out\\n\")\n    p.write_text(s.replace(old, new, 1))\n    print(\"LINUX_AEA_PATCHED\")\nelif \"via ipsw fw aea\" in s:\n    print(\"LINUX_AEA_ALREADY_PATCHED\")\nelse:\n    raise SystemExit(\"OLD_AEA not found\")\nPY\n"
+    - name: Official defconfig fetch and tree (v1.1.2)
+      run: 'set -eux
+
+        cd UniXNU
+
+        ./unixnu defconfig sheng_macos_defconfig -D ../UniXNU-sheng --os macos-27
+
+        ./unixnu fetch -D ../UniXNU-sheng --os macos-27
+
+        ./unixnu tree -D ../UniXNU-sheng --os macos-27
+
+        '
+    - name: Suppress clang overriding-option error for component arm driver builds
+      run: 'set -eux
+
+        KS=UniXNU/scripts/kernel_target.py
+
+        test -f "$KS"
+
+        sed -i "s/IOS_VERSION = os.environ.get(''UNIXNU_IOS_VERSION'', ''17.0'')/IOS_VERSION = ''27.0''/" "$KS"
+
+        grep -q "IOS_VERSION = ''27.0''" "$KS"
+
+        KT=$(find UniXNU/out -type f -path ''*/tree/scripts/kernel_target.py'' | head -1)
+
+        test -n "$KT"
+
+        sed -i "s/IOS_VERSION = os.environ.get(''UNIXNU_IOS_VERSION'', ''17.0'')/IOS_VERSION = ''27.0''/" "$KT"
+
+        grep -q "IOS_VERSION = ''27.0''" "$KT"
+
+        CS=UniXNU/scripts/build-arm-driver.py
+
+        test -f "$CS"
+
+        sed -i "s/''-Werror'', //g" "$CS"
+
+        ! grep -q "''-Werror''" "$CS"
+
+        F=$(find UniXNU/out -type f -path ''*/tree/scripts/build-arm-driver.py'' | head -1)
+
+        test -n "$F"
+
+        echo "$F"
+
+        sed -i "s/''-Werror'', //g" "$F"
+
+        ! grep -q "''-Werror''" "$F"
+
+        '
+    - name: Apply camera AE/AWB smoothing source patch
+      run: 'set -eux
+
+        python3 UniXNU-sheng/scripts/patch-camera-awb-smooth.py
+
+        grep -q ''qcom_awb_prev_gain_r'' UniXNU-sheng/drivers/QcomCamera/src/QcomCamIsp.c
+
+        grep -q ''qcom_awb_prev_gain_r \* 3U'' UniXNU-sheng/drivers/QcomCamera/src/QcomCamIsp.c
+
+        '
+    - name: Build kernel on Linux (v1.1.2 awbsmooth3)
+      env:
+        UNIXNU_IOS_VERSION: '27.0'
+        UNIXNU_UNIQUE_CHIP_ID: '00000001'
+        UNIXNU_PAGE_SIZE: '16384'
+        UNIXNU_GPU_BACKEND: native
+        SHENG_RAM_GB: '12'
+        UNIXNU_FIRMWARE_DEFINES: SHENG_RAM_GB=12
+        UNIXNU_DATA_GIB: '210'
+        UNIXNU_LAB_ACCOUNT: unixnu
+        UNIXNU_LAB_PASSWORD: password
+      run: "set -eux\ncd UniXNU\nexport PATH=\"/opt/unixnu-linux/llvm/bin:$PATH\"\necho \"llvm-objcopy=$(command -v llvm-objcopy)\"\nllvm-objcopy --version | head -1\nif ! ./unixnu build kernel -D ../UniXNU-sheng --os macos-27 --ipsw \"$IPSW_URL\"; then\n  echo \"first kernel build failed; applying ptrauth header workaround\"\n  ROOTP=out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache\n  FILES=$(grep -RIl 'authenticates-null-values' \"$ROOTP\" 2>/dev/null || true)\n  echo \"$FILES\"\n  test -n \"$FILES\"\n  for f in $FILES; do sed -i 's/, \"authenticates-null-values\"//g' \"$f\"; done\n  if grep -RIl 'authenticates-null-values' \"$ROOTP\"; then echo 'ptrauth patch failed'; exit 1; fi\nATOMSRC=out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work/libkern/os/atomic_private.h\ntest -f \"$ATOMSRC\"\npython3 - \"$ATOMSRC\" <<'PY'\nimport sys\nfrom pathlib import Path\np=Path(sys.argv[1]); s=p.read_text()\nold=\"#if defined(__arm64__) && defined(__ARM_ARCH_8_2__)\"\nif old in s:\n    p.write_text(s.replace(old, \"#if defined(__arm64__)\"))\n    print(\"ATOMIC_CAS_HEADER_PATCHED\")\nelse:\n    print(\"ATOMIC_CAS_HEADER_ALREADY_PATCHED\")\nPY\nbefore=$(grep -c 'defined(__ARM_ARCH_8_2__)' \"$ATOMSRC\" || true)\nif [ \"$before\" != \"0\" ]; then echo 'atomic CAS patch failed'; exit 1; fi\n  if ! ./unixnu build kernel -D ../UniXNU-sheng --os macos-27 --ipsw \"$IPSW_URL\"; then\n    echo \"second build failed; patching the now-existing arm-driver compile record\"\n    TARGETREC=$(find out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu/ios-obj -name 'IOPlatformExpert.cpo.json' | head -1)\n    echo \"TARGETREC=$TARGETREC\"\n    test -n \"$TARGETREC\"\n    sed -i -E 's/apple-ios17\\.0(\\.0)?/apple-ios27.0.0/g' \"$TARGETREC\"\n    grep -q 'apple-ios27.0' \"$TARGETREC\"\n    OBJDIR=out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu/ios-obj\n    OLD=$(grep -RIl -E 'apple-ios17\\.0|iphoneos-version-min=17\\.0' \"$OBJDIR\" 2>/dev/null || true)\n    echo \"OLD_TARGET_RECORDS=$OLD\"\n    if [ -n \"$OLD\" ]; then for f in $OLD; do sed -i -E 's/apple-ios17\\.0(\\.0)?/apple-ios27.0.0/g; s/iphoneos-version-min=17\\.0(\\.0)?/iphoneos-version-min=27.0/g' \"$f\"; done; fi\n    ./unixnu build kernel -D ../UniXNU-sheng --os macos-27 --ipsw \"$IPSW_URL\"\n  fi\nfi\nKFILE=$(find out -type f -path '*/kernel/kernel.macho' | head -1)\ntest -n \"$KFILE\"\nls -lh \"$KFILE\"\nsha256sum \"$KFILE\"\nmkdir -p \"$RUNNER_TEMP/awbsmooth3-linux-kernel\"\ncp \"$KFILE\" \"$RUNNER_TEMP/awbsmooth3-linux-kernel/kernel.macho\"\ncp \"$(dirname \"$KFILE\")/kernel.json\" \"$RUNNER_TEMP/awbsmooth3-linux-kernel/\" 2>/dev/null || true\nfind out -path '*/logs/*' -type f -name '*kernel*' | head -30\n"
+    - name: Upload awbsmooth3 Linux kernel
+      uses: actions/upload-artifact@v4
+      with:
+        name: awbsmooth3-linux-kernel
+        path: ${{ runner.temp }}/awbsmooth3-linux-kernel
+        if-no-files-found: error
+        retention-days: 7
+'on':
+  workflow_dispatch: null
