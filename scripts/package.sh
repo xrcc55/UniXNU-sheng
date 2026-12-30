@@ -33,6 +33,11 @@ EOF
 }
 
 DEVICE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# [experiment 2026-12-30] Reduce QcomCamera chroma gain 1.5x -> 1.0x to test colored-noise reduction.
+CAMERA_ISP="$DEVICE/drivers/QcomCamera/src/QcomCamIsp.c"
+test -f "$CAMERA_ISP"
+sed -i 's/kSaturationNum = 3,/kSaturationNum = 2,/' "$CAMERA_ISP"
+grep -q 'kSaturationNum = 2,' "$CAMERA_ISP"
 OS_RAW=""
 UNIXNU_ARG="${UNIXNU_ROOT:-}"
 PAGE_SIZE_RAW=""
